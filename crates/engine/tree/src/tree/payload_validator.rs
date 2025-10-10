@@ -768,7 +768,9 @@ where
         executor
             .evm_mut()
             .precompiles_mut()
-            .map_precompiles(|_, precompile| TimingPrecompile::wrap(precompile, precompile_timing.clone()));
+            .map_precompiles(|address, precompile| {
+                TimingPrecompile::wrap(precompile, precompile_timing.clone(), *address)
+            });
 
         let execution_start = Instant::now();
         let state_hook = Box::new(handle.state_hook());

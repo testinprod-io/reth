@@ -1,3 +1,4 @@
+use alloy_primitives::Address;
 use reth_evm::precompiles::{DynPrecompile, Precompile, PrecompileInput};
 use revm::precompile::{PrecompileId, PrecompileResult};
 use std::{
@@ -6,34 +7,43 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Aggregates total elapsed time per precompile during a single block execution.
+/// Aggregates total elapsed time per precompile (by address) during a single block execution.
 #[derive(Clone, Default)]
-pub struct PrecompileTimingAggregator(Arc<Mutex<HashMap<PrecompileId, u128>>>);
+pub struct PrecompileTimingAggregator(
+    Arc<Mutex<(HashMap<Address, u128>, HashMap<Address, PrecompileId>)>>,
+);
 
 impl PrecompileTimingAggregator {
-    /// Records elapsed time for the given precompile id.
-    pub fn record(&self, id: PrecompileId, elapsed: Duration) {
+    /// Records elapsed time for the given precompile address and id.
+    pub fn record(&self, address: Address, id: PrecompileId, elapsed: Duration) {
         let nanos = elapsed.as_nanos();
         let mut guard = self.0.lock().expect("precompile timing mutex poisoned");
-        *guard.entry(id).or_insert(0) += nanos;
+        let (ref mut times, ref mut ids) = *guard;
+        *times.entry(address).or_insert(0) += nanos;
+        ids.entry(address).or_insert(id);
     }
 
-    /// Returns a snapshot of the aggregated timings in nanoseconds.
-    pub fn snapshot(&self) -> HashMap<PrecompileId, u128> {
+    /// Returns a snapshot of the aggregated timings in nanoseconds keyed by address.
+    pub fn snapshot(&self) -> (HashMap<Address, u128>, HashMap<Address, PrecompileId>) {
         self.0.lock().expect("precompile timing mutex poisoned").clone()
     }
 
     /// Formats the current snapshot as a compact string sorted by descending time.
     pub fn format_summary(&self) -> String {
-        let mut entries: Vec<(PrecompileId, u128)> = self.snapshot().into_iter().collect();
+        let (times, ids) = self.snapshot();
+        let mut entries: Vec<(Address, u128)> = times.into_iter().collect();
         // Sort by descending elapsed nanos
         entries.sort_by(|a, b| b.1.cmp(&a.1));
 
         let mut parts = Vec::with_capacity(entries.len());
-        for (id, nanos) in entries {
+        for (address, nanos) in entries {
             // convert to milliseconds with 3 decimals
             let ms = nanos as f64 / 1_000_000.0;
-            parts.push(format!("{}={:.3}ms", precompile_id_to_str(&id), ms));
+            let label = ids
+                .get(&address)
+                .map(|id| precompile_label_for(address, id))
+                .unwrap_or_else(|| format!("0x{address:02x}"));
+            parts.push(format!("{}={:.3}ms", label, ms));
         }
         parts.join(", ")
     }
@@ -44,18 +54,19 @@ impl PrecompileTimingAggregator {
 pub struct TimingPrecompile {
     inner: DynPrecompile,
     id: PrecompileId,
+    address: Address,
     aggregator: PrecompileTimingAggregator,
 }
 
 impl TimingPrecompile {
-    pub fn new(inner: DynPrecompile, aggregator: PrecompileTimingAggregator) -> Self {
+    pub fn new(inner: DynPrecompile, aggregator: PrecompileTimingAggregator, address: Address) -> Self {
         let id = inner.precompile_id().clone();
-        Self { inner, id, aggregator }
+        Self { inner, id, address, aggregator }
     }
 
     /// Wraps a [`DynPrecompile`] with timing instrumentation.
-    pub fn wrap(inner: DynPrecompile, aggregator: PrecompileTimingAggregator) -> DynPrecompile {
-        let wrapped = Self::new(inner, aggregator);
+    pub fn wrap(inner: DynPrecompile, aggregator: PrecompileTimingAggregator, address: Address) -> DynPrecompile {
+        let wrapped = Self::new(inner, aggregator, address);
         let id = wrapped.id.clone();
         let wrapped_cloned = wrapped.clone();
         (id, move |input: PrecompileInput<'_>| -> PrecompileResult { wrapped_cloned.call(input) })
@@ -69,7 +80,7 @@ impl Precompile for TimingPrecompile {
     fn call(&self, input: PrecompileInput<'_>) -> PrecompileResult {
         let start = Instant::now();
         let result = self.inner.call(input);
-        self.aggregator.record(self.id.clone(), start.elapsed());
+        self.aggregator.record(self.address, self.id.clone(), start.elapsed());
         result
     }
 }
@@ -99,6 +110,33 @@ pub fn precompile_id_to_str(id: &PrecompileId) -> String {
         PrecompileId::Custom(custom) => custom.borrow(),
     };
     s.to_owned()
+}
+
+/// Returns a human-friendly label for a precompile, preferring the stable id string when available,
+/// otherwise falling back to address-based well-known names or hex address.
+pub fn precompile_label_for(address: Address, id: &PrecompileId) -> String {
+    // Prefer canonical ID mapping if it's one of the known variants.
+    match id {
+        PrecompileId::Custom(s) if s == "closure" => {} // fall through to address mapping
+        _ => return precompile_id_to_str(id),
+    }
+
+    // Fallback to address-based labels for common Ethereum precompiles.
+    let last = address.as_slice()[19];
+    let label = match last {
+        0x01 => "ECREC",
+        0x02 => "SHA256",
+        0x03 => "RIPEMD160",
+        0x04 => "ID",
+        0x05 => "MODEXP",
+        0x06 => "BN254_ADD",
+        0x07 => "BN254_MUL",
+        0x08 => "BN254_PAIRING",
+        0x09 => "BLAKE2F",
+        0x0a => "KZG_POINT_EVALUATION",
+        _ => return format!("0x{address:02x}"),
+    };
+    label.to_owned()
 }
 
 
