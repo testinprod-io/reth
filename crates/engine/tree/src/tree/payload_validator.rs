@@ -5,6 +5,7 @@ use crate::tree::{
     error::{InsertBlockError, InsertBlockErrorKind, InsertPayloadError},
     executor::WorkloadExecutor,
     instrumented_state::InstrumentedStateProvider,
+    precompile_timing::{PrecompileTimingAggregator, TimingPrecompile},
     payload_processor::PayloadProcessor,
     persistence_state::CurrentPersistenceAction,
     precompile_cache::{CachedPrecompile, CachedPrecompileMetrics, PrecompileCacheMap},
@@ -743,6 +744,9 @@ where
         let ctx = self.execution_ctx_for(input);
         let mut executor = self.evm_config.create_executor(evm, ctx);
 
+        // Create a per-block precompile timing aggregator and wrap precompiles.
+        let precompile_timing = PrecompileTimingAggregator::default();
+
         if !self.config.precompile_cache_disabled() {
             // Only cache pure precompiles to avoid issues with stateful precompiles
             executor.evm_mut().precompiles_mut().map_pure_precompiles(|address, precompile| {
@@ -760,6 +764,12 @@ where
             });
         }
 
+        // Wrap all precompiles with timing instrumentation.
+        executor
+            .evm_mut()
+            .precompiles_mut()
+            .map_precompiles(|_, precompile| TimingPrecompile::wrap(precompile, precompile_timing.clone()));
+
         let execution_start = Instant::now();
         let state_hook = Box::new(handle.state_hook());
         let output = self.metrics.execute_metered(
@@ -770,6 +780,21 @@ where
         let execution_finish = Instant::now();
         let execution_time = execution_finish.duration_since(execution_start);
         debug!(target: "engine::tree", elapsed = ?execution_time, number=?num_hash.number, "Executed block");
+
+        // Emit a single-line summary with total elapsed time per precompile for this block.
+        let summary = {
+            let s = precompile_timing.format_summary();
+            if s.is_empty() { String::from("-") } else { s }
+        };
+        if matches!(input, BlockOrPayload::Payload(_)) {
+            info!(
+                target: "engine::precompiles",
+                number = ?num_hash.number,
+                hash = ?num_hash.hash,
+                precompile_times = %summary,
+                "Precompile timing"
+            );
+        }
         Ok(output)
     }
 
